@@ -105,3 +105,33 @@ the bigger tiles. Run with `bench/run.sh --round 3`.
 **Predictions, written before running (P5000):** the third block does most of the work.
 `single_2blk` about 41 ms, `pair_2blk` about 38, `single_3blk` about 34, `pair_3blk` 32.3 as before.
 If `pair_2blk` beats `single_3blk`, that is wrong.
+
+## Round 3 results (2026-12-23)
+
+| Variant | P5000 ms | P5000 speed | P40 ms | P40 speed |
+| --- | --- | --- | --- | --- |
+| `original` | 42.35 | 1.00x | 31.61 | 1.00x |
+| `single_2blk` | 41.98 | 1.01x | 31.79 | 0.99x |
+| `pair_2blk` | 39.26 | 1.08x | 29.59 | 1.07x |
+| `single_3blk` | 33.46 | 1.27x | 25.27 | 1.25x |
+| **`pair_3blk`** | **32.02** | **1.32x** | **24.18** | **1.31x** |
+| `small_pair_4blk` | 35.75 | 1.18x | 26.61 | 1.19x |
+| `256thr_pair_3blk` | 34.85 | 1.22x | 26.55 | 1.19x |
+
+**The prediction held.** What each change is worth, on its own:
+
+| Change | P5000 | P40 |
+| --- | --- | --- |
+| Third block per SM (`single_2blk` to `single_3blk`) | 1.25x | 1.26x |
+| Pair loads, with two blocks | 1.07x | 1.07x |
+| Pair loads, with three blocks | 1.04x | 1.05x |
+| 8 x 8 tiles (`256thr_pair_3blk` to `pair_3blk`) | 1.09x | 1.10x |
+
+- **The kernel was limited by occupancy.** A third block, with no other change, is worth 25%.
+- The third block pays more with 8 x 8 tiles (1.25x) than it did in the 256-thread design (about 1.09x, `half_fetch` to
+  `half_both_3`).
+- A fourth block did not pay, because fitting it needs a 16-key tray, which means twice as many trips and barriers.
+- Both cards agree within 2 points on every row, so this looks like a property of the architecture, not of one card.
+
+16-bit values are what made room for the third block. That is the whole trick: **store values in 16 bits to buy occupancy,
+not to save bandwidth.**
