@@ -243,9 +243,9 @@ __global__ void attn_k2(const int* __restrict__ Q, const int* __restrict__ K, co
   }
 }
 
-// v4: same arithmetic as v2, about 1.3x faster on GP102 and GP104. v2 was limited by occupancy: shared memory and registers
+// v4: same arithmetic as v2, about 1.4x faster on GP102 and GP104. v2 was limited by occupancy: shared memory and registers
 // both capped it at 2 blocks per SM. Keeping V in 16 bits makes room for a third (worth 1.25x); 8 x 8 blend tiles and two
-// values per shared load do the rest. Measurements, including what did not work: bench/README.md
+// values per shared load add to that, and fetching the next tray early is worth another 8%. Measurements, including what did not work: bench/README.md
 __global__ void __launch_bounds__(128, 3) attn_k4(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
                      const float* __restrict__ ks, const int* __restrict__ Vh, float* __restrict__ O, int L, float sm,
                      const float* __restrict__ kb_) {
@@ -272,18 +272,30 @@ __global__ void __launch_bounds__(128, 3) attn_k4(const int* __restrict__ Q, con
   for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] = 0.f;
   __syncthreads();
 
+  int4 nk[2], nv[4];                              // the next tray, carried in registers
+  auto fetch = [&](int k1) {
+    for (int a = 0; a < 2; a++) {
+      int i = tid + a * NT, row = k1 + i / (DW / 4);
+      nk[a] = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[i % (DW / 4)] : make_int4(0, 0, 0, 0);
+    }
+    for (int a = 0; a < 4; a++) {                 // 16 bytes = 8 half-precision values, kept packed
+      int i = tid + a * NT, row = k1 + i / (HD / 8);
+      nv[a] = row < L ? reinterpret_cast<const int4*>(Vh + (base + row) * (HD / 2))[i % (HD / 8)] : make_int4(0, 0, 0, 0);
+    }
+  };
+  fetch(0);
+
   for (int k0 = 0; k0 < L; k0 += BN) {
-    for (int i = tid; i < BN * (DW / 4); i += NT) {
-      int r = i / (DW / 4), w = (i % (DW / 4)) * 4, row = k0 + r;
-      int4 v = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[w / 4] : make_int4(0, 0, 0, 0);
+    for (int a = 0; a < 2; a++) {
+      int i = tid + a * NT, r = i / (DW / 4), w = (i % (DW / 4)) * 4; int4 v = nk[a];
       Ks[r][w] = v.x; Ks[r][w + 1] = v.y; Ks[r][w + 2] = v.z; Ks[r][w + 3] = v.w;
     }
-    for (int i = tid; i < BN * (HD / 8); i += NT) {            // 16 bytes = 8 half-precision values, kept packed
-      int r = i / (HD / 8), w = (i % (HD / 8)) * 4, row = k0 + r;
-      int4 v = row < L ? reinterpret_cast<const int4*>(Vh + (base + row) * (HD / 2))[w / 4] : make_int4(0, 0, 0, 0);
+    for (int a = 0; a < 4; a++) {
+      int i = tid + a * NT, r = i / (HD / 8), w = (i % (HD / 8)) * 4; int4 v = nv[a];
       Vs[r][w] = v.x; Vs[r][w + 1] = v.y; Vs[r][w + 2] = v.z; Vs[r][w + 3] = v.w;
     }
     __syncthreads();
+    fetch(k0 + BN);                               // ask for the next tray now, so the wait hides behind this one's work
     {
       int acc[4][CPT];
       for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = 0;
@@ -540,7 +552,7 @@ def load():
     if _MOD[0] is None:
         from torch.utils.cpp_extension import load_inline
         os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
-        _MOD[0] = load_inline("p40_int8_attn_v6", _CPP, cuda_sources=_SRC, functions=["attn_int8", "prep_rows", "attn_dp2a", "prep_v"],
+        _MOD[0] = load_inline("p40_int8_attn_v7", _CPP, cuda_sources=_SRC, functions=["attn_int8", "prep_rows", "attn_dp2a", "prep_v"],
                               extra_cuda_cflags=["-O3", "-gencode=arch=compute_61,code=sm_61"], verbose=False)
         STATUS[0] = "compiled"
     return _MOD[0]

@@ -144,3 +144,36 @@ and carries it in registers while it scores and blends. Same bytes, same arithme
 **Predictions, written before running:** if that wait is what extra blocks were hiding, `pre_2blk` gains the most over
 `pair_2blk` (39.3 ms on the P5000), because it has the fewest other blocks to cover for it. `pre_3blk` gains 5-15% over
 `best_so_far`. If neither moves, the stall is somewhere else, most likely in the barriers.
+
+## Round 4 results (2026-12-23)
+
+| Variant | P5000 ms | P5000 speed | P40 ms | P40 speed |
+| --- | --- | --- | --- | --- |
+| `original` | 42.70 | 1.00x | 31.62 | 1.00x |
+| `best_so_far` | 32.28 | 1.32x | 24.17 | 1.31x |
+| `pre_2blk` | 35.44 | 1.20x | 26.34 | 1.20x |
+| **`pre_3blk`** | **29.76** | **1.43x** | **22.33** | **1.42x** |
+| `pre_small_4blk` | 33.61 | 1.27x | 24.83 | 1.27x |
+
+**Both predictions held.** Early fetch is worth 8% with three blocks and 11-12% with two (against `pair_2blk` in round 3).
+Waiting on GPU memory was part of what the third block had been hiding, but not all of it.
+
+### Through PyTorch, as the node calls it
+
+`bench/attn_check.py`, PyTorch 2.5.1, 30 heads x 4096 tokens, preparation included. This is v4 before early fetch was added.
+
+| | P5000 | P40 | Error, P5000 / P40 |
+| --- | --- | --- | --- |
+| INT8 v2 (old) | 44.16 ms | 33.28 ms | 0.193% / 0.218% |
+| INT8 v4 (new) | 34.64 ms (1.27x) | 26.80 ms (1.24x) | 0.193% / 0.218% |
+
+The gain is smaller than the kernel's alone because preparing the inputs takes the same few milliseconds either way.
+
+## Round 5: wider shared-memory loads
+
+Most shared-memory loads here are broadcasts: 32 threads ask for only 2 to 16 different numbers, so most lanes return copies.
+Loading 16 bytes at a time fills them. `wide_score` does that for scoring; `+w2` and `+w4` also take 2 or 4 attention weights
+per load in the blend. Run with `bench/run.sh --round 5`.
+
+**Prediction, written before running:** `wide_score+w4` gains 5-10% over `early_fetch`. **Stopping rule, also set in advance:**
+if the best of these gains less than 3%, this kernel is finished.

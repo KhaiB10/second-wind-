@@ -165,15 +165,20 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
 // and "pair loads" can be tested separately.
 // PRE: ask for the next tray right after unpacking this one. The data waits in registers, so the block no longer stands
 // still for a trip to GPU memory at the start of every tray.
-template <int BN, bool GH, bool SH, bool PAIR, int XR, int NB, bool PRE = false>
+// WL: wider shared-memory loads. Most loads here are broadcasts: 32 threads ask for only 2 to 16 different numbers, so most of
+// the 32 lanes come back with copies. Asking for 16 bytes at a time fills them. 1 = scoring only, 2 / 4 = also that many
+// attention weights per load in the blend.
+template <int BN, bool GH, bool SH, bool PAIR, int XR, int NB, bool PRE = false, int WL = 0>
 __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
                      const float* __restrict__ ks, const void* __restrict__ V, float* __restrict__ O, int L, float sm) {
   static_assert(SH || !PAIR, "pair loads need 16-bit values in shared memory");
   static_assert((GH && SH) || !PRE, "prefetch keeps values packed in 16 bits");
+  static_assert(PAIR || WL < 2, "wide weight loads use pair loads for the values");
   constexpr int CPT = BN / 8, KPT = BN / 2, NT = 128, VW = SH ? HD / 2 + 1 : HD + 1;
-  __shared__ int Qs[BM][DW + 1];
-  __shared__ int Ks[BN][DW + 1];
-  __shared__ float Ss[BM][BN + 1];
+  constexpr int PD = WL ? 4 : 1;                  // row padding: 16-byte loads need 16-byte aligned rows
+  __shared__ __align__(16) int Qs[BM][DW + PD];
+  __shared__ __align__(16) int Ks[BN][DW + PD];
+  __shared__ __align__(16) float Ss[BM][BN + PD];
   __shared__ float m_s[BM], l_s[BM], a_s[BM];
   __shared__ int Vs[BN + XR][VW];
   const int tid = threadIdx.x;
@@ -256,12 +261,25 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
     {
       int acc[4][CPT];
       for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = 0;
+      if (WL) {
+#pragma unroll 2
+        for (int w = 0; w < DW; w += 4) {
+          int4 qa[4], kb[CPT];
+          for (int i = 0; i < 4; i++) qa[i] = *reinterpret_cast<const int4*>(&Qs[sy + 16 * i][w]);
+          for (int j = 0; j < CPT; j++) kb[j] = *reinterpret_cast<const int4*>(&Ks[sx * CPT + j][w]);
+          for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) {
+            acc[i][j] = __dp4a(qa[i].x, kb[j].x, acc[i][j]); acc[i][j] = __dp4a(qa[i].y, kb[j].y, acc[i][j]);
+            acc[i][j] = __dp4a(qa[i].z, kb[j].z, acc[i][j]); acc[i][j] = __dp4a(qa[i].w, kb[j].w, acc[i][j]);
+          }
+        }
+      } else {
 #pragma unroll 8
       for (int w = 0; w < DW; w++) {
         int qa[4], kb[CPT];
         for (int i = 0; i < 4; i++) qa[i] = Qs[sy + 16 * i][w];
         for (int j = 0; j < CPT; j++) kb[j] = Ks[sx * CPT + j][w];
         for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = __dp4a(qa[i], kb[j], acc[i][j]);
+      }
       }
       for (int j = 0; j < CPT; j++) {
         int c = sx * CPT + j, col = k0 + c;
@@ -289,6 +307,24 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
     }
     __syncthreads();
     for (int i = 0; i < 8; i++) { float a = a_s[ty * 8 + i]; for (int j = 0; j < 8; j++) o[i][j] *= a; }
+    if (WL >= 2) {
+      constexpr int PS = WL >= 2 ? WL : 1;        // keys per load
+      for (int c0 = 0; c0 < BN; c0 += PS) {
+        float pa[PS][8];
+        for (int i = 0; i < 8; i++) {
+          if (PS == 4) { float4 x = *reinterpret_cast<const float4*>(&Ss[ty * 8 + i][c0]); pa[0][i] = x.x; pa[1 % PS][i] = x.y; pa[2 % PS][i] = x.z; pa[3 % PS][i] = x.w; }
+          else { float2 x = *reinterpret_cast<const float2*>(&Ss[ty * 8 + i][c0]); pa[0][i] = x.x; pa[1 % PS][i] = x.y; }
+        }
+        for (int u = 0; u < PS; u++) {
+          float vb[8];
+          for (int j = 0; j < 4; j++) {
+            int w = Vs[c0 + u][tx + 16 * j]; __half2 h = *reinterpret_cast<__half2*>(&w);
+            vb[2 * j] = __low2float(h); vb[2 * j + 1] = __high2float(h);
+          }
+          for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[u][i] * vb[j];
+        }
+      }
+    } else {
 #pragma unroll 4
     for (int c = 0; c < BN; c++) {
       float pa[8], vb[8];
@@ -301,6 +337,7 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
         else vb[j] = reinterpret_cast<const float*>(Vs[c])[tx + 16 * j];
       }
       for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[i] * vb[j];
+    }
     }
     __syncthreads();
   }
@@ -422,6 +459,11 @@ int main(int argc, char** argv) {
     {"pre_2blk",        attn_wide<32, true, true, true, 32, 2, true>, 32, true, true, {}, 0, 128, 4},
     {"pre_3blk",        attn_wide<32, true, true, true, 0,  3, true>, 32, true, true, {}, 0, 128, 4},
     {"pre_small_4blk",  attn_wide<16, true, true, true, 0,  4, true>, 16, true, true, {}, 0, 128, 4},
+    // round 5: wider shared-memory loads, on top of the early fetch
+    {"early_fetch",     attn_wide<32, true, true, true, 0, 3, true, 0>, 32, true, true, {}, 0, 128, 5},   // = pre_3blk
+    {"wide_score",      attn_wide<32, true, true, true, 0, 3, true, 1>, 32, true, true, {}, 0, 128, 5},
+    {"wide_score+w2",   attn_wide<32, true, true, true, 0, 3, true, 2>, 32, true, true, {}, 0, 128, 5},
+    {"wide_score+w4",   attn_wide<32, true, true, true, 0, 3, true, 4>, 32, true, true, {}, 0, 128, 5},
   };
   if (only) vars.erase(std::remove_if(vars.begin() + 1, vars.end(), [&](const Variant& a) { return a.round != only; }), vars.end());
   dim3 grid((L + BM - 1) / BM, BH);
