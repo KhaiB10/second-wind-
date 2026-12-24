@@ -6,7 +6,7 @@ prompts.json: [{"name": "cat", "text": "a cat", "width": 1024, "height": 1024, "
 Starts its own ComfyUI on a private port and stops it at the end. In every mode each prompt is drawn twice: once with another
 seed to warm up (model loading, spike calibration, text encoding), then the one that is timed and kept.
 Runs on the card named in CUDA_VISIBLE_DEVICES. Needs only the standard library plus a working ComfyUI."""
-import argparse, json, os, subprocess, sys, time, urllib.error, urllib.request
+import argparse, glob, json, os, signal, subprocess, sys, time, urllib.error, urllib.request
 
 MODES = "off,int8_spike_split,int8_spike_split+attention"
 
@@ -44,15 +44,22 @@ def main():
 
     log = open(os.path.join(out, "comfyui.log"), "w")
     # fp32 because Pascal is slow at fp16; 6 GB held back because the node keeps its own INT8 copy of the weights
-    cmd = [sys.executable, "main.py", "--listen", "127.0.0.1", "--port", str(a.port), "--force-fp32", "--reserve-vram", "6",
+    cmd = [sys.executable, "-X", "faulthandler", "main.py", "--listen", "127.0.0.1", "--port", str(a.port), "--force-fp32", "--reserve-vram", "6",
            "--disable-dynamic-vram", "--output-directory", out] + a.comfy_args.split()
-    server = subprocess.Popen(cmd, cwd=a.comfy, stdout=log, stderr=subprocess.STDOUT)
+    # Keep our compiled kernels next to ComfyUI. PyTorch marks a build in progress with a file called "lock" and waits for it
+    # without limit, so a build that was once interrupted would hang every later start. Only this script uses this folder.
+    kernels = os.path.join(os.path.dirname(os.path.abspath(a.comfy)), "kernels")
+    for f in glob.glob(os.path.join(kernels, "**", "lock"), recursive=True): os.remove(f)
+    env = dict(os.environ, TORCH_EXTENSIONS_DIR=kernels)
+    server = subprocess.Popen(cmd, cwd=a.comfy, stdout=log, stderr=subprocess.STDOUT, env=env)
     try:
-        for _ in range(900):            # the first start also compiles the CUDA kernels
+        for _ in range(420):            # the first start also compiles the CUDA kernels
             if server.poll() is not None: sys.exit(f"ComfyUI stopped while starting; see {log.name}")
             try: gpu = call("/system_stats")["devices"][0]["name"]; break
             except (urllib.error.URLError, OSError): time.sleep(1)
-        else: sys.exit(f"ComfyUI did not start; see {log.name}")
+        else:
+            server.send_signal(signal.SIGABRT); server.wait(20)      # writes where it was stuck into the log
+            sys.exit(f"ComfyUI did not start in 7 minutes; see the end of {log.name}")
         print(gpu, flush=True)
 
         def draw(p, mode, seed, prefix):
