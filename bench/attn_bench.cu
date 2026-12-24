@@ -29,7 +29,7 @@ constexpr int BM = 64;    // queries per block
 constexpr int HD = 128;   // head size
 constexpr int DW = 32;    // 128 INT8 values packed into 32 ints
 
-template <int BN, bool GH, bool SH, int NB>
+template <int BN, bool GH, bool SH, int NB, bool PAIR = false>
 __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
                      const float* __restrict__ ks, const void* __restrict__ V, float* __restrict__ O, int L, float sm) {
   constexpr int CPT = BN / 16;                    // key columns per thread when scoring
@@ -136,7 +136,11 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
     for (int c = 0; c < BN; c++) {
       float pa[4], vb[8];
       for (int i = 0; i < 4; i++) pa[i] = Ss[ty * 4 + i][c];
-      for (int j = 0; j < 8; j++)
+      if (PAIR) for (int j = 0; j < 4; j++) {
+        int w = Vs[c][tx + 16 * j]; __half2 h = *reinterpret_cast<__half2*>(&w);
+        vb[2 * j] = __low2float(h); vb[2 * j + 1] = __high2float(h);
+      }
+      else for (int j = 0; j < 8; j++)
         vb[j] = SH ? __half2float(reinterpret_cast<const __half*>(Vs[c])[tx + 16 * j])
                    : reinterpret_cast<const float*>(Vs[c])[tx + 16 * j];
       for (int i = 0; i < 4; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[i] * vb[j];
@@ -147,7 +151,7 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
     int r = ty * 4 + i, row = q0 + r;
     if (row >= L) continue;
     float inv = 1.f / l_s[r];
-    for (int j = 0; j < 8; j++) O[(base + row) * HD + tx + 16 * j] = o[i][j] * inv;
+    for (int j = 0; j < 8; j++) O[(base + row) * HD + (PAIR ? 2 * (tx + 16 * (j / 2)) + j % 2 : tx + 16 * j)] = o[i][j] * inv;
   }
 }
 
@@ -156,18 +160,21 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
 // A thread that computes an r x c tile loads r + c numbers from shared memory and gets r * c multiplies out of them.
 // The original blends 4 x 8 tiles (12 loads, 32 multiplies) and scores 4 x 2 (6 loads, 8 dp4a). With 128 threads the tiles
 // become 8 x 8 (16 loads, 64 multiplies) and 4 x 4 (8 loads, 16 dp4a): the same arithmetic from about a third fewer loads.
-// With SH, one 4-byte load also brings two 16-bit values.
-template <bool GH, bool SH, int NB>
+// PAIR: with 16-bit values in shared memory, one 4-byte load brings two of them.
+// XR: unused extra rows in shared memory. They do no work; they only stop a third block from fitting, so that "third block"
+// and "pair loads" can be tested separately.
+template <int BN, bool GH, bool SH, bool PAIR, int XR, int NB>
 __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
                      const float* __restrict__ ks, const void* __restrict__ V, float* __restrict__ O, int L, float sm) {
-  constexpr int BN = 32, NT = 128, VW = SH ? HD / 2 + 1 : HD + 1;
+  static_assert(SH || !PAIR, "pair loads need 16-bit values in shared memory");
+  constexpr int CPT = BN / 8, KPT = BN / 2, NT = 128, VW = SH ? HD / 2 + 1 : HD + 1;
   __shared__ int Qs[BM][DW + 1];
   __shared__ int Ks[BN][DW + 1];
   __shared__ float Ss[BM][BN + 1];
   __shared__ float m_s[BM], l_s[BM], a_s[BM];
-  __shared__ int Vs[BN][VW];
+  __shared__ int Vs[BN + XR][VW];
   const int tid = threadIdx.x;
-  const int sy = tid % 16, sx = tid / 16;         // scoring tile: queries sy + 16 i, keys sx * 4 + j
+  const int sy = tid % 16, sx = tid / 16;         // scoring tile: queries sy + 16 i, keys sx * CPT + j
   const int ty = tid / 16, tx = tid % 16;         // blending tile: queries ty * 8 + i, 8 channels spread by 16
   const int bh = blockIdx.y, q0 = blockIdx.x * BM;
   const long base = (long)bh * L;
@@ -218,32 +225,32 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
     }
     __syncthreads();
     {
-      int acc[4][4];
-      for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0;
+      int acc[4][CPT];
+      for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = 0;
 #pragma unroll 8
       for (int w = 0; w < DW; w++) {
-        int qa[4], kb[4];
+        int qa[4], kb[CPT];
         for (int i = 0; i < 4; i++) qa[i] = Qs[sy + 16 * i][w];
-        for (int j = 0; j < 4; j++) kb[j] = Ks[sx * 4 + j][w];
-        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = __dp4a(qa[i], kb[j], acc[i][j]);
+        for (int j = 0; j < CPT; j++) kb[j] = Ks[sx * CPT + j][w];
+        for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = __dp4a(qa[i], kb[j], acc[i][j]);
       }
-      for (int j = 0; j < 4; j++) {
-        int c = sx * 4 + j, col = k0 + c;
+      for (int j = 0; j < CPT; j++) {
+        int c = sx * CPT + j, col = k0 + c;
         float ksc = col < L ? ks[base + col] : 0.f;
         for (int i = 0; i < 4; i++) Ss[sy + 16 * i][c] = col < L ? (float)acc[i][j] * qsc[i] * ksc : -INFINITY;
       }
     }
     __syncthreads();
-    {   // running softmax, 2 threads per query, 16 keys each
+    {   // running softmax, 2 threads per query
       int r = tid / 2, part = tid % 2;
       float mx = -INFINITY;
-      for (int c = 0; c < 16; c++) mx = fmaxf(mx, Ss[r][part * 16 + c]);
+      for (int c = 0; c < KPT; c++) mx = fmaxf(mx, Ss[r][part * KPT + c]);
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
       float m_old = m_s[r], m_new = fmaxf(m_old, mx), sum = 0.f;
       __syncwarp();
-      for (int c = 0; c < 16; c++) {
-        float s = Ss[r][part * 16 + c], p = s == -INFINITY ? 0.f : __expf(s - m_new);
-        Ss[r][part * 16 + c] = p; sum += p;
+      for (int c = 0; c < KPT; c++) {
+        float s = Ss[r][part * KPT + c], p = s == -INFINITY ? 0.f : __expf(s - m_new);
+        Ss[r][part * KPT + c] = p; sum += p;
       }
       sum += __shfl_xor_sync(0xffffffff, sum, 1);
       if (part == 0) {
@@ -257,11 +264,12 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
     for (int c = 0; c < BN; c++) {
       float pa[8], vb[8];
       for (int i = 0; i < 8; i++) pa[i] = Ss[ty * 8 + i][c];
-      for (int j = 0; j < (SH ? 4 : 8); j++) {
-        if (SH) {
+      for (int j = 0; j < (PAIR ? 4 : 8); j++) {
+        if (PAIR) {
           int w = Vs[c][tx + 16 * j]; __half2 h = *reinterpret_cast<__half2*>(&w);
           vb[2 * j % 8] = __low2float(h); vb[(2 * j + 1) % 8] = __high2float(h);
-        } else vb[j] = reinterpret_cast<const float*>(Vs[c])[tx + 16 * j];
+        } else if (SH) vb[j] = __half2float(reinterpret_cast<const __half*>(Vs[c])[tx + 16 * j]);
+        else vb[j] = reinterpret_cast<const float*>(Vs[c])[tx + 16 * j];
       }
       for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[i] * vb[j];
     }
@@ -272,7 +280,7 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
     if (row >= L) continue;
     float inv = 1.f / l_s[r];
     for (int j = 0; j < 8; j++) {
-      int d = SH ? 2 * (tx + 16 * (j / 2)) + j % 2 : tx + 16 * j;
+      int d = PAIR ? 2 * (tx + 16 * (j / 2)) + j % 2 : tx + 16 * j;
       O[(base + row) * HD + d] = o[i][j] * inv;
     }
   }
@@ -288,7 +296,7 @@ __global__ void read_all(const float4* __restrict__ x, long n, float* out) {
 }
 
 typedef void (*Kern)(const int*, const int*, const float*, const float*, const void*, float*, int, float);
-struct Variant { const char* name; Kern fn; int BN; bool GH, SH; std::vector<float> ms; double err; int NT = 256; };
+struct Variant { const char* name; Kern fn; int BN; bool GH, SH; std::vector<float> ms; double err; int NT = 256; int round = 1; };
 
 static double median(std::vector<float> v) {
   std::sort(v.begin(), v.end()); size_t n = v.size();
@@ -299,11 +307,12 @@ template <class T> static T* upload(const std::vector<T>& h) {
 }
 
 int main(int argc, char** argv) {
-  int L = 4096, BH = 30, rounds = 25; const char* json = nullptr;
+  int L = 4096, BH = 30, rounds = 25, only = 0; const char* json = nullptr;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "--tokens")) L = atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "--heads")) BH = atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "--rounds")) rounds = atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--round")) only = atoi(argv[i + 1]);      // that round's variants plus the original
     else if (!strcmp(argv[i], "--json")) json = argv[i + 1];
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 1; }
   }
@@ -369,10 +378,18 @@ int main(int argc, char** argv) {
     {"tray16_4",        attn<16, false, false, 4>, 16, false, false, {}, 0},
     {"tray16_3_half",   attn<16, true,  false, 3>, 16, true,  false, {}, 0},
     {"tray16_4_half",   attn<16, true,  false, 4>, 16, true,  false, {}, 0},
-    {"wide",            attn_wide<false, false, 2>, 32, false, false, {}, 0, 128},   // fewer shared-memory loads only
-    {"wide_fetch",      attn_wide<true,  false, 2>, 32, true,  false, {}, 0, 128},
-    {"wide_half",       attn_wide<true,  true,  3>, 32, true,  true,  {}, 0, 128},   // and two values per load, 3 blocks
+    {"wide",            attn_wide<32, false, false, false, 0, 2>, 32, false, false, {}, 0, 128, 2},   // fewer shared-memory loads only
+    {"wide_fetch",      attn_wide<32, true,  false, false, 0, 2>, 32, true,  false, {}, 0, 128, 2},
+    {"wide_half",       attn_wide<32, true,  true,  true,  0, 3>, 32, true,  true,  {}, 0, 128, 2},   // = pair_3blk
+    // round 3: 16-bit values everywhere; only pair loads and the third block change
+    {"single_2blk",     attn_wide<32, true,  true,  false, 32, 2>, 32, true,  true,  {}, 0, 128, 3},
+    {"pair_2blk",       attn_wide<32, true,  true,  true,  32, 2>, 32, true,  true,  {}, 0, 128, 3},
+    {"single_3blk",     attn_wide<32, true,  true,  false, 0,  3>, 32, true,  true,  {}, 0, 128, 3},
+    {"pair_3blk",       attn_wide<32, true,  true,  true,  0,  3>, 32, true,  true,  {}, 0, 128, 3},
+    {"small_pair_4blk", attn_wide<16, true,  true,  true,  0,  4>, 16, true,  true,  {}, 0, 128, 3},   // does a fourth block pay?
+    {"256thr_pair_3blk",attn<32, true, true, 3, true>,             32, true,  true,  {}, 0, 256, 3},   // pair loads without big hands
   };
+  if (only) vars.erase(std::remove_if(vars.begin() + 1, vars.end(), [&](const Variant& a) { return a.round != only; }), vars.end());
   dim3 grid((L + BM - 1) / BM, BH);
   auto run = [&](Variant& a) {
     CK(cudaEventRecord(e0));

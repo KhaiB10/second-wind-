@@ -87,3 +87,21 @@ for each other while loads are in flight.
 
 `wide_half` is the best kernel so far, but it changes two things at once: two values per load, and a third block per SM.
 Round 3 has to separate them. Until then we know *that* it is faster, not *why*.
+
+## Round 3: why did `wide_half` win?
+
+It changed two things at once: a third block per SM, and pair loads (one 4-byte load brings two 16-bit values). Here is every
+combination, with everything else held the same. The two-block versions carry unused shared memory, which does no work and
+only stops a third block from fitting.
+
+| | 2 blocks per SM | 3 blocks per SM |
+| --- | --- | --- |
+| One value per load | `single_2blk` | `single_3blk` |
+| Two values per load | `pair_2blk` | `pair_3blk` (= `wide_half`) |
+
+Two extras: `small_pair_4blk` asks whether a fourth block pays, and `256thr_pair_3blk` asks whether pair loads help without
+the bigger tiles. Run with `bench/run.sh --round 3`.
+
+**Predictions, written before running (P5000):** the third block does most of the work.
+`single_2blk` about 41 ms, `pair_2blk` about 38, `single_3blk` about 34, `pair_3blk` 32.3 as before.
+If `pair_2blk` beats `single_3blk`, that is wrong.
