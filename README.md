@@ -13,13 +13,37 @@ The Tesla P40 (Pascal, 2016) is a cheap 24 GB card, but it is weak at 16-bit flo
 
 **Same picture:** drawn from the same seed, 97.6% of the INT8 picture's lines fall within 3 pixels of the normal-math picture's lines. Two different seeds score 81%. With the attention kernel on as well, against the INT8 picture: SSIM 0.912 and 98.9% line match on a portrait, 0.815 and 98.4% on a landscape. Caching the spike columns changes no arithmetic at all, so the picture is bit-identical to the 31.6 s version.
 
+> **Correction, December 2026.** Until now the node in this repo had no `+attention` option and never called `attn.py`, so
+> nobody else could reproduce the last two rows of this table. That was our mistake. The option is now in the node, rebuilt on
+> ComfyUI's attention hook. The times above were measured in November with the version that was never published, and have not
+> been reproduced: the published version was measured on 24 December, below, and is slower than that.
+
+**New: a faster attention kernel, on two cards.** In a standalone benchmark the kernel is now **1.43x faster on a Quadro
+P5000 and 1.42x faster on a Tesla P40**, with the same error. It had been limited to two thread blocks per SM; storing
+the values in 16 bits made room for a third, and fetching each batch of keys early hides the wait for memory. Predictions, results and the ideas that failed: [bench/README.md](bench/README.md).
+Called from PyTorch with
+preparation included, it is 1.38x and 1.33x. 
+
+**Full pictures with the published node** (24 December 2026, Tesla P40, ComfyUI 0.50.0, Z-Image Turbo, 1024x1024, 8 steps,
+seconds from request to saved file, one timed picture per mode after a warm-up):
+
+| Mode | Seconds | Speed |
+| --- | --- | --- |
+| `off` | 67.4 | 1.00x |
+| `int8_spike_split` | 40.6 | 1.66x |
+| **`int8_spike_split+attention`** | **34.5** | **1.95x** |
+
+ComfyUI also moved most of the model off the card and back for every picture in this test, which costs all three modes time and
+is included. On the 16 GB Quadro P5000 `off` works, but both INT8 modes are blocked for now: the node keeps its own INT8 weights
+next to ComfyUI's copy, and together they do not fit. Reproduce with `bench/setup_comfy.sh` and `bench/picture.py`.
+
 ![normal math vs INT8 vs INT8 with spike splitting](docs/compare.png)
 
 ## How it works
 
 1. **Weights** are squeezed to 8 bits once, with one scale per output row, and cached on the GPU.
 2. **Inputs** are squeezed to 8 bits on every call, with one scale per token, by a fused CUDA kernel. They are multiplied with `torch._int_mm` (INT8 × INT8 → INT32) and scaled back to float by a second fused kernel. Before fusing, the eight separate prep steps around each multiply ate most of the gain.
-3. **INT8 attention** (`attn.py`). Our own flash-style CUDA kernel for Pascal: one block takes 64 queries, walks the keys 32 at a time, and keeps a running softmax per query, so the full query-by-key score table is never written to memory. Scores are computed with `__dp4a` (four byte-products per instruction). The keys are mean-centred first — softmax ignores a constant shift per query, so subtracting the average key changes nothing mathematically while removing the channel spikes that wreck 8-bit math. On the model's own saved attention inputs: **56.6 ms → 38.3 ms, 1.48×, with 0.73–1.53% error.**
+3. **INT8 attention** (`attn.py`). Our own flash-style CUDA kernel for Pascal: one block takes 64 queries, walks the keys 32 at a time, and keeps a running softmax per query, so the full query-by-key score table is never written to memory. Scores are computed with `__dp4a` (four byte-products per instruction). The keys are mean-centred first — softmax ignores a constant shift per query, so subtracting the average key changes nothing mathematically while removing the channel spikes that wreck 8-bit math. On the model's own saved attention inputs: **56.6 ms → 38.3 ms, 1.48×, with 0.73–1.53% error** (November's v2 kernel; v4 is now the default).
 4. **Spike splitting.** A few input channels carry huge outliers, up to 84,000× the average in the feed-forward "down" layers. The node finds them during each layer's first three calls. From then on, those channels go through normal float math and the rest through INT8. This is the LLM.int8() decomposition idea (Dettmers et al., 2022) applied to an image model, and it halves the error in the worst layers.
 5. **Those spike columns are cached on the GPU.** They have to be, and for a long time they were not — see below.
 
@@ -52,7 +76,7 @@ The lesson is not about INT8. We had spent days tuning kernels that were already
 | Copying spike weights from the host | — | 6.9 s → **0** |
 | **Total kernel time** | — | **29.3 s** |
 
-**Attention is now the single biggest line that is still ours to fix**, at 28.8% of kernel time. We already know it is *not* arithmetic-bound: putting P·V in INT8 as well saved only 4.9 ms of a predicted 12 ms while costing 6.77% error, which says the kernel is waiting on memory or occupancy, not on multiply throughput. That is the next thing to profile properly.
+**Attention is now the single biggest line that is still ours to fix**, at 28.8% of kernel time. We already know it is *not* arithmetic-bound: putting P·V in INT8 as well saved only 4.9 ms of a predicted 12 ms while costing 6.77% error, which says the kernel is waiting on memory or occupancy, not on multiply throughput. **Answered in December: it was occupancy.** See [bench/README.md](bench/README.md).
 
 ## Install
 
@@ -72,7 +96,9 @@ The lesson is not about INT8. We had spent days tuning kernels that were already
 
 ## Limits
 
-- Tested on one card (Tesla P40) and one model (Z-Image Turbo, which ComfyUI loads as `NextDiT`). The node patches every `torch.nn.Linear` in the diffusion model, so other DiT models may work, but they are untested.
+- Pictures were tested on one card (Tesla P40) and one model (Z-Image Turbo, which ComfyUI loads as `NextDiT`). The node patches every `torch.nn.Linear` in the diffusion model, so other DiT models may work, but they are untested.
+- INT8 attention handles self-attention with 128-wide heads and no mask. Other calls fall back to ComfyUI's own code, and the
+  log says so.
 - INT8 draws a close sibling of the normal picture, not a bit-exact copy.
 - The cached INT8 weights take about 6 GB of extra GPU memory, and ComfyUI holds that between runs: on a 24 GB card, expect roughly 8.6 GB resident once warm. The cached spike columns are a small addition on top of that.
 - Disabling ECC on the card frees about 1 GB and some memory bandwidth. It needs a cold power cycle, not a reboot.

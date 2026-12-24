@@ -14,6 +14,7 @@ _SRC = r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #define BM 64
 #define BN 32
 #define HD 128
@@ -242,6 +243,119 @@ __global__ void attn_k2(const int* __restrict__ Q, const int* __restrict__ K, co
   }
 }
 
+// v4: same arithmetic as v2, about 1.4x faster on GP102 and GP104. v2 was limited by occupancy: shared memory and registers
+// both capped it at 2 blocks per SM. Keeping V in 16 bits makes room for a third (worth 1.25x); 8 x 8 blend tiles and two
+// values per shared load add to that, and fetching the next tray early is worth another 8%. Measurements, including what did not work: bench/README.md
+__global__ void __launch_bounds__(128, 3) attn_k4(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
+                     const float* __restrict__ ks, const int* __restrict__ Vh, float* __restrict__ O, int L, float sm,
+                     const float* __restrict__ kb_) {
+  constexpr int CPT = BN / 8, KPT = BN / 2, NT = 128, VW = HD / 2 + 1;
+  __shared__ int Qs[BM][DW + 1];
+  __shared__ int Ks[BN][DW + 1];
+  __shared__ float Ss[BM][BN + 1];
+  __shared__ float m_s[BM], l_s[BM], a_s[BM];
+  __shared__ int Vs[BN][VW];
+  const int tid = threadIdx.x;
+  const int sy = tid % 16, sx = tid / 16;         // scoring tile: queries sy + 16 i, keys sx * CPT + j
+  const int ty = tid / 16, tx = tid % 16;         // blending tile: queries ty * 8 + i, 8 channels spread by 16
+  const int bh = blockIdx.y, q0 = blockIdx.x * BM;
+  const long base = (long)bh * L;
+
+  for (int i = tid; i < BM * (DW / 4); i += NT) {
+    int r = i / (DW / 4), w = (i % (DW / 4)) * 4, row = q0 + r;
+    int4 v = row < L ? reinterpret_cast<const int4*>(Q + (base + row) * DW)[w / 4] : make_int4(0, 0, 0, 0);
+    Qs[r][w] = v.x; Qs[r][w + 1] = v.y; Qs[r][w + 2] = v.z; Qs[r][w + 3] = v.w;
+  }
+  if (tid < BM) { m_s[tid] = -INFINITY; l_s[tid] = 0.f; }
+  float qsc[4], o[8][8];
+  for (int i = 0; i < 4; i++) { int row = q0 + sy + 16 * i; qsc[i] = row < L ? qs[base + row] * sm : 0.f; }
+  for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] = 0.f;
+  __syncthreads();
+
+  int4 nk[2], nv[4];                              // the next tray, carried in registers
+  auto fetch = [&](int k1) {
+    for (int a = 0; a < 2; a++) {
+      int i = tid + a * NT, row = k1 + i / (DW / 4);
+      nk[a] = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[i % (DW / 4)] : make_int4(0, 0, 0, 0);
+    }
+    for (int a = 0; a < 4; a++) {                 // 16 bytes = 8 half-precision values, kept packed
+      int i = tid + a * NT, row = k1 + i / (HD / 8);
+      nv[a] = row < L ? reinterpret_cast<const int4*>(Vh + (base + row) * (HD / 2))[i % (HD / 8)] : make_int4(0, 0, 0, 0);
+    }
+  };
+  fetch(0);
+
+  for (int k0 = 0; k0 < L; k0 += BN) {
+    for (int a = 0; a < 2; a++) {
+      int i = tid + a * NT, r = i / (DW / 4), w = (i % (DW / 4)) * 4; int4 v = nk[a];
+      Ks[r][w] = v.x; Ks[r][w + 1] = v.y; Ks[r][w + 2] = v.z; Ks[r][w + 3] = v.w;
+    }
+    for (int a = 0; a < 4; a++) {
+      int i = tid + a * NT, r = i / (HD / 8), w = (i % (HD / 8)) * 4; int4 v = nv[a];
+      Vs[r][w] = v.x; Vs[r][w + 1] = v.y; Vs[r][w + 2] = v.z; Vs[r][w + 3] = v.w;
+    }
+    __syncthreads();
+    fetch(k0 + BN);                               // ask for the next tray now, so the wait hides behind this one's work
+    {
+      int acc[4][CPT];
+      for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = 0;
+#pragma unroll 8
+      for (int w = 0; w < DW; w++) {
+        int qa[4], ka[CPT];
+        for (int i = 0; i < 4; i++) qa[i] = Qs[sy + 16 * i][w];
+        for (int j = 0; j < CPT; j++) ka[j] = Ks[sx * CPT + j][w];
+        for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = __dp4a(qa[i], ka[j], acc[i][j]);
+      }
+      for (int j = 0; j < CPT; j++) {
+        int c = sx * CPT + j, col = k0 + c;
+        float ksc = col < L ? ks[base + col] : 0.f;
+        float kb = (kb_ && col < L) ? kb_[base + col] : 0.f;
+        for (int i = 0; i < 4; i++) Ss[sy + 16 * i][c] = col < L ? (float)acc[i][j] * qsc[i] * ksc + kb : -INFINITY;
+      }
+    }
+    __syncthreads();
+    {   // running softmax, 2 threads per query
+      int r = tid / 2, part = tid % 2;
+      float mx = -INFINITY;
+      for (int c = 0; c < KPT; c++) mx = fmaxf(mx, Ss[r][part * KPT + c]);
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+      float m_old = m_s[r], m_new = fmaxf(m_old, mx), sum = 0.f;
+      __syncwarp();
+      for (int c = 0; c < KPT; c++) {
+        float s = Ss[r][part * KPT + c], p = s == -INFINITY ? 0.f : __expf(s - m_new);
+        Ss[r][part * KPT + c] = p; sum += p;
+      }
+      sum += __shfl_xor_sync(0xffffffff, sum, 1);
+      if (part == 0) {
+        float alpha = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
+        a_s[r] = alpha; l_s[r] = l_s[r] * alpha + sum; m_s[r] = m_new;
+      }
+    }
+    __syncthreads();
+    for (int i = 0; i < 8; i++) { float a = a_s[ty * 8 + i]; for (int j = 0; j < 8; j++) o[i][j] *= a; }
+#pragma unroll 4
+    for (int c = 0; c < BN; c++) {
+      float pa[8], vb[8];
+      for (int i = 0; i < 8; i++) pa[i] = Ss[ty * 8 + i][c];
+      for (int j = 0; j < 4; j++) {
+        int w = Vs[c][tx + 16 * j]; __half2 h = *reinterpret_cast<__half2*>(&w);
+        vb[2 * j] = __low2float(h); vb[2 * j + 1] = __high2float(h);
+      }
+      for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[i] * vb[j];
+    }
+    __syncthreads();
+  }
+  for (int i = 0; i < 8; i++) {
+    int r = ty * 8 + i, row = q0 + r;
+    if (row >= L) continue;
+    float inv = 1.f / l_s[r];
+    for (int j = 0; j < 8; j++) {
+      int d = 2 * (tx + 16 * (j / 2)) + j % 2;
+      O[(base + row) * HD + d] = o[i][j] * inv;
+    }
+  }
+}
+
 // one warp per token row of 128 values: subtract the head's mean vector (optional), find the row peak, write 8 bits + scale
 __global__ void prep_rows_k(const float* __restrict__ x, const float* __restrict__ mean, int8_t* __restrict__ q,
                             float* __restrict__ s, int L, int rows) {
@@ -398,6 +512,13 @@ torch::Tensor attn_int8(torch::Tensor Q, torch::Tensor K, torch::Tensor qs, torc
   auto O = torch::empty({BH, L, HD}, qs.options());
   dim3 grid((L + BM - 1) / BM, BH);
   auto st = at::cuda::getCurrentCUDAStream();
+  if (ver == 4) {                                              // Vf holds fp16 here
+    TORCH_CHECK(Vf.scalar_type() == torch::kHalf && !pv8, "v4 needs fp16 values");
+    attn_k4<<<grid, 128, 0, st>>>(Q.data_ptr<int>(), K.data_ptr<int>(), qs.data_ptr<float>(), ks.data_ptr<float>(),
+        reinterpret_cast<const int*>(Vf.data_ptr<at::Half>()), O.data_ptr<float>(), (int)L, (float)sm,
+        kbias.numel() ? kbias.data_ptr<float>() : nullptr);
+    return O;
+  }
   if (ver == 2) {
     if (pv8)
       attn_k2<true><<<grid, 256, 0, st>>>(Q.data_ptr<int>(), K.data_ptr<int>(), qs.data_ptr<float>(), ks.data_ptr<float>(),
@@ -431,7 +552,7 @@ def load():
     if _MOD[0] is None:
         from torch.utils.cpp_extension import load_inline
         os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
-        _MOD[0] = load_inline("p40_int8_attn_v5", _CPP, cuda_sources=_SRC, functions=["attn_int8", "prep_rows", "attn_dp2a", "prep_v"],
+        _MOD[0] = load_inline("p40_int8_attn_v7", _CPP, cuda_sources=_SRC, functions=["attn_int8", "prep_rows", "attn_dp2a", "prep_v"],
                               extra_cuda_cflags=["-O3", "-gencode=arch=compute_61,code=sm_61"], verbose=False)
         STATUS[0] = "compiled"
     return _MOD[0]
@@ -494,15 +615,17 @@ def prep_fused(q, k, v, smooth_q=True):
     return qi.view(torch.int32), ki.view(torch.int32), qs, ks, v.reshape(B * H, L, D).float().contiguous(), kbias
 
 
-def int8_attention(q, k, v, pv8=False, smooth=True, ver=2, smooth_q=True):
-    """fast path: fused prep + kernel v2 with 16-byte loads (fp32 blend). Other options use the reference path."""
-    if pv8 or not smooth or ver != 2:
-        return int8_attention_reference(q, k, v, pv8=pv8, smooth=smooth, ver=ver, smooth_q=smooth_q)
+def int8_attention(q, k, v, pv8=False, smooth=True, ver=4, smooth_q=True):
+    """fast path: fused prep + kernel v4 (16-bit values, 3 blocks per SM), or v2 with ver=2. Other options use the
+    reference path. v4 stores V in fp16, so values are clamped to +-65504; use ver=2 if a model needs more."""
+    if pv8 or not smooth or ver not in (2, 4):
+        return int8_attention_reference(q, k, v, pv8=pv8, smooth=smooth, ver=2 if ver == 4 else ver, smooth_q=smooth_q)
     m = load()
     B, H, L, D = q.shape
     Qp, Kp, qs, ks, v2, kbias = prep_fused(q, k, v, smooth_q)
     e = torch.empty(0, device=q.device)
-    O = m.attn_int8(Qp, Kp, qs, ks, e.int(), e, v2, L, 1 / math.sqrt(D), False, 2, kbias)
+    if ver == 4: v2 = v2.clamp(-65504, 65504).half()
+    O = m.attn_int8(Qp, Kp, qs, ks, e.int(), e, v2, L, 1 / math.sqrt(D), False, ver, kbias)
     return O.view(B, H, L, D)
 
 
