@@ -21,7 +21,8 @@ The Tesla P40 (Pascal, 2016) is a cheap 24 GB card, but it is weak at 16-bit flo
 **New: a faster attention kernel, on two cards.** In a standalone benchmark the kernel is now **1.43x faster on a Quadro
 P5000 and 1.42x faster on a Tesla P40**, with the same error. It had been limited to two thread blocks per SM; storing
 the values in 16 bits made room for a third, and fetching each batch of keys early hides the wait for memory. Predictions, results and the ideas that failed: [bench/README.md](bench/README.md).
-It has not been timed on a full picture yet.
+Called from PyTorch with
+preparation included, it is 1.38x and 1.33x. It has not been timed on a full picture yet.
 
 ![normal math vs INT8 vs INT8 with spike splitting](docs/compare.png)
 

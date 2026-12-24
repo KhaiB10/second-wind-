@@ -177,3 +177,24 @@ per load in the blend. Run with `bench/run.sh --round 5`.
 
 **Prediction, written before running:** `wide_score+w4` gains 5-10% over `early_fetch`. **Stopping rule, also set in advance:**
 if the best of these gains less than 3%, this kernel is finished.
+
+## Round 5 results (2026-12-23)
+
+| Variant | P5000 ms | P5000 speed | P40 ms | P40 speed |
+| --- | --- | --- | --- | --- |
+| `original` | 42.73 | 1.00x | 31.63 | 1.00x |
+| **`early_fetch`** | **29.77** | **1.44x** | **22.34** | **1.42x** |
+| `wide_score` | 32.31 | 1.32x | 24.34 | 1.30x |
+| `wide_score+w2` | 33.74 | 1.27x | 25.48 | 1.24x |
+| `wide_score+w4` | 32.61 | 1.31x | 24.56 | 1.29x |
+
+**The prediction was wrong.** Wider shared-memory loads were 8-14% slower on both cards, not 5-10% faster. We did not
+measure why. By the rule set in advance, this kernel is finished: `early_fetch` is the final version, and it is what
+`attn.py` ships as v4.
+
+### Final numbers through PyTorch, preparation included
+
+| | P5000 | P40 | Error, P5000 / P40 |
+| --- | --- | --- | --- |
+| INT8 v2 (old) | 44.36 ms | 33.28 ms | 0.193% / 0.218% |
+| **INT8 v4 (final)** | **32.22 ms (1.38x)** | **25.01 ms (1.33x)** | 0.193% / 0.218% |
