@@ -605,14 +605,14 @@ def prep_fused(q, k, v, smooth_q=True):
 
 def int8_attention(q, k, v, pv8=False, smooth=True, ver=4, smooth_q=True):
     """fast path: fused prep + kernel v4 (16-bit values, 3 blocks per SM), or v2 with ver=2. Other options use the
-    reference path. v4 stores V in fp16, so |v| must stay under 65504; check with ver=2 if a model has huge values."""
+    reference path. v4 stores V in fp16, so values are clamped to +-65504; use ver=2 if a model needs more."""
     if pv8 or not smooth or ver not in (2, 4):
         return int8_attention_reference(q, k, v, pv8=pv8, smooth=smooth, ver=2 if ver == 4 else ver, smooth_q=smooth_q)
     m = load()
     B, H, L, D = q.shape
     Qp, Kp, qs, ks, v2, kbias = prep_fused(q, k, v, smooth_q)
     e = torch.empty(0, device=q.device)
-    if ver == 4: v2 = v2.half()
+    if ver == 4: v2 = v2.clamp(-65504, 65504).half()
     O = m.attn_int8(Qp, Kp, qs, ks, e.int(), e, v2, L, 1 / math.sqrt(D), False, ver, kbias)
     return O.view(B, H, L, D)
 

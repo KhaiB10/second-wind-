@@ -163,10 +163,13 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
 // PAIR: with 16-bit values in shared memory, one 4-byte load brings two of them.
 // XR: unused extra rows in shared memory. They do no work; they only stop a third block from fitting, so that "third block"
 // and "pair loads" can be tested separately.
-template <int BN, bool GH, bool SH, bool PAIR, int XR, int NB>
+// PRE: ask for the next tray right after unpacking this one. The data waits in registers, so the block no longer stands
+// still for a trip to GPU memory at the start of every tray.
+template <int BN, bool GH, bool SH, bool PAIR, int XR, int NB, bool PRE = false>
 __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
                      const float* __restrict__ ks, const void* __restrict__ V, float* __restrict__ O, int L, float sm) {
   static_assert(SH || !PAIR, "pair loads need 16-bit values in shared memory");
+  static_assert((GH && SH) || !PRE, "prefetch keeps values packed in 16 bits");
   constexpr int CPT = BN / 8, KPT = BN / 2, NT = 128, VW = SH ? HD / 2 + 1 : HD + 1;
   __shared__ int Qs[BM][DW + 1];
   __shared__ int Ks[BN][DW + 1];
@@ -190,7 +193,31 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
   for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] = 0.f;
   __syncthreads();
 
+  constexpr int NK = BN * (DW / 4) / NT, NV = BN * (HD / 8) / NT;       // 16-byte pieces each thread carries per tray
+  int4 nk[NK], nv[NV];
+  auto fetch = [&](int k1) {
+    for (int a = 0; a < NK; a++) {
+      int i = tid + a * NT, row = k1 + i / (DW / 4);
+      nk[a] = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[i % (DW / 4)] : make_int4(0, 0, 0, 0);
+    }
+    for (int a = 0; a < NV; a++) {
+      int i = tid + a * NT, row = k1 + i / (HD / 8);
+      nv[a] = row < L ? reinterpret_cast<const int4*>((const __half*)V + (base + row) * HD)[i % (HD / 8)] : make_int4(0, 0, 0, 0);
+    }
+  };
+  if (PRE) fetch(0);
+
   for (int k0 = 0; k0 < L; k0 += BN) {
+    if (PRE) {
+      for (int a = 0; a < NK; a++) {
+        int i = tid + a * NT, r = i / (DW / 4), w = (i % (DW / 4)) * 4; int4 v = nk[a];
+        Ks[r][w] = v.x; Ks[r][w + 1] = v.y; Ks[r][w + 2] = v.z; Ks[r][w + 3] = v.w;
+      }
+      for (int a = 0; a < NV; a++) {
+        int i = tid + a * NT, r = i / (HD / 8), w = (i % (HD / 8)) * 4; int4 v = nv[a];
+        Vs[r][w] = v.x; Vs[r][w + 1] = v.y; Vs[r][w + 2] = v.z; Vs[r][w + 3] = v.w;
+      }
+    } else {
     for (int i = tid; i < BN * (DW / 4); i += NT) {
       int r = i / (DW / 4), w = (i % (DW / 4)) * 4, row = k0 + r;
       int4 v = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[w / 4] : make_int4(0, 0, 0, 0);
@@ -223,7 +250,9 @@ __global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, 
         }
       }
     }
+    }
     __syncthreads();
+    if (PRE) fetch(k0 + BN);
     {
       int acc[4][CPT];
       for (int i = 0; i < 4; i++) for (int j = 0; j < CPT; j++) acc[i][j] = 0;
@@ -388,6 +417,11 @@ int main(int argc, char** argv) {
     {"pair_3blk",       attn_wide<32, true,  true,  true,  0,  3>, 32, true,  true,  {}, 0, 128, 3},
     {"small_pair_4blk", attn_wide<16, true,  true,  true,  0,  4>, 16, true,  true,  {}, 0, 128, 3},   // does a fourth block pay?
     {"256thr_pair_3blk",attn<32, true, true, 3, true>,             32, true,  true,  {}, 0, 256, 3},   // pair loads without big hands
+    // round 4: fetch the next tray early
+    {"best_so_far",     attn_wide<32, true, true, true, 0,  3>,       32, true, true, {}, 0, 128, 4},
+    {"pre_2blk",        attn_wide<32, true, true, true, 32, 2, true>, 32, true, true, {}, 0, 128, 4},
+    {"pre_3blk",        attn_wide<32, true, true, true, 0,  3, true>, 32, true, true, {}, 0, 128, 4},
+    {"pre_small_4blk",  attn_wide<16, true, true, true, 0,  4, true>, 16, true, true, {}, 0, 128, 4},
   };
   if (only) vars.erase(std::remove_if(vars.begin() + 1, vars.end(), [&](const Variant& a) { return a.round != only; }), vars.end());
   dim3 grid((L + BM - 1) / BM, BH);

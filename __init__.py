@@ -8,6 +8,7 @@ INT8 at load time:
            torch._int_mm (INT8 x INT8 -> INT32), and scaled back to float by a second fused kernel
   spikes   the few input channels with huge outliers are found during each layer's first 3 calls and from then on
            go through normal float math (the LLM.int8() decomposition idea), which halves the error in the worst layers
+  attention  (mode int8_spike_split+attention) our own INT8 attention kernel, in attn.py
 Measured on a Tesla P40 with Z-Image Turbo, 1024x1024, 8 steps: 72.1 s -> 36.1 s per picture, and 97.6% of the lines
 land within 3 pixels of the normal-math picture. See README.md.
 
@@ -201,16 +202,48 @@ def _make_forward(m, orig):
         usable = x2 is not None and x.is_cuda and K % 8 == 0 and N % 8 == 0 and x2.shape[0] > 16
         if mode == "off" or not usable:
             return orig(x, *a, **k)
-        y = _int8_fast(m, x2, split="static" if mode == "int8_spike_split" else False)
+        y = _int8_fast(m, x2, split="static" if mode.startswith("int8_spike_split") else False)
         return y.reshape(*x.shape[:-1], N).to(x.dtype)
     return forward
+
+
+# ------------------------------------------------------------------ attention
+def _attn_reason(q, k, heads, mask, skip_reshape, kw):
+    """None if our kernel can do this call, otherwise why not"""
+    if not q.is_cuda: return "not on the GPU"
+    if mask is not None: return "it uses a mask"
+    if q.shape != k.shape: return "queries and keys differ in shape"
+    if kw.get("scale") is not None: return "it uses a custom scale"
+    if (q.shape[-1] if skip_reshape else q.shape[-1] // heads) != 128: return "head size is not 128"
+    return None
+
+
+def _make_attention(kernel):
+    """ComfyUI's optimized_attention_override: takes over the calls our kernel supports and passes the rest through"""
+    told = set()
+
+    def override(func, q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kw):
+        why = _attn_reason(q, k, heads, mask, skip_reshape, kw)
+        if why not in told:
+            told.add(why)
+            print("[Second Wind] INT8 attention is running" if why is None else
+                  f"[Second Wind] some attention calls use ComfyUI's own code because {why}")
+        if why is not None:
+            return func(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape,
+                        skip_output_reshape=skip_output_reshape, **kw)
+        b, dtype = q.shape[0], v.dtype
+        if not skip_reshape:
+            q, k, v = (t.reshape(b, -1, heads, 128).transpose(1, 2) for t in (q, k, v))
+        out = kernel(q, k, v).to(dtype)                    # [B, heads, tokens, 128]
+        return out if skip_output_reshape else out.transpose(1, 2).reshape(b, -1, heads * 128)
+    return override
 
 
 class P40Int8:
     """ComfyUI node: MODEL in, MODEL out. Put it between the model loader and the sampler."""
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"model": ("MODEL",), "mode": (["int8_spike_split", "int8", "off"],)}}
+        return {"required": {"model": ("MODEL",), "mode": (["int8_spike_split+attention", "int8_spike_split", "int8", "off"],)}}
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "Second Wind"
@@ -222,9 +255,20 @@ class P40Int8:
                 if not getattr(mod, "_p40", False):
                     mod.forward = _make_forward(mod, mod.forward); mod._p40 = True; n += 1
                 mod._p40_mode = mode
-        print(f"[Second Wind] mode={mode}, {n} layers wrapped, {KERNEL_STATUS}")
+        attention = "ComfyUI's own"
+        if mode.endswith("+attention"):
+            try:
+                from . import attn
+                attn.load()
+                model = model.clone()
+                opts = model.model_options["transformer_options"] = dict(model.model_options.get("transformer_options", {}))
+                opts["optimized_attention_override"] = _make_attention(attn.int8_attention)
+                attention = "INT8"
+            except Exception as e:
+                attention = f"ComfyUI's own, because attn.py did not build ({type(e).__name__}: {str(e)[:200]})"
+        print(f"[Second Wind] mode={mode}, {n} layers wrapped, {KERNEL_STATUS}, attention: {attention}")
         return (model,)
 
 
 NODE_CLASS_MAPPINGS = {"P40Int8": P40Int8}
-NODE_DISPLAY_NAME_MAPPINGS = {"P40Int8": "Second Wind: P40 INT8 (2x faster)"}
+NODE_DISPLAY_NAME_MAPPINGS = {"P40Int8": "Second Wind: P40 INT8"}

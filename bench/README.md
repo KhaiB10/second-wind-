@@ -135,3 +135,12 @@ If `pair_2blk` beats `single_3blk`, that is wrong.
 
 16-bit values are what made room for the third block. That is the whole trick: **store values in 16 bits to buy occupancy,
 not to save bandwidth.**
+
+## Round 4: fetch the next tray early
+
+At the start of every tray a block waits for GPU memory. `pre_*` asks for the next tray right after unpacking the current one,
+and carries it in registers while it scores and blends. Same bytes, same arithmetic. Run with `bench/run.sh --round 4`.
+
+**Predictions, written before running:** if that wait is what extra blocks were hiding, `pre_2blk` gains the most over
+`pair_2blk` (39.3 ms on the P5000), because it has the fewest other blocks to cover for it. `pre_3blk` gains 5-15% over
+`best_so_far`. If neither moves, the stall is somewhere else, most likely in the barriers.
