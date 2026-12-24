@@ -26,4 +26,46 @@ Both caps say 2, so relieving only one of them cannot help.
 3. **`half_counter_3`** may lose: it converts 16-bit to 32-bit inside the hot loop, 16 times more often than `half_fetch`.
 4. **`tray16_4`** may lose to `tray16_3`: at 64 registers the compiler starts spilling to memory.
 
-Results go here once measured, including the predictions that turn out wrong.
+## Round 1 results (2026-12-23)
+
+Median of 25 rounds. All variants: 0.06% error against the exact answer.
+
+| Variant | Blocks per SM | P5000 ms | P5000 speed | P40 ms | P40 speed |
+| --- | --- | --- | --- | --- | --- |
+| `original` | 2 | 42.68 | 1.00x | 31.58 | 1.00x |
+| `half_fetch` | 2 | 41.93 | 1.02x | 31.02 | 1.02x |
+| `half_counter_3` | 3 | 39.64 | 1.08x | 29.99 | 1.05x |
+| **`half_both_3`** | 3 | **38.50** | **1.11x** | **29.11** | **1.08x** |
+| `tray16_2` | 2 | 52.34 | 0.82x | 39.59 | 0.80x |
+| `tray16_3` | 3 | 49.11 | 0.87x | 37.14 | 0.85x |
+| `tray16_4` | 4 | 46.71 | 0.91x | 34.47 | 0.92x |
+| `tray16_3_half` | 3 | 46.09 | 0.93x | 34.85 | 0.91x |
+| `tray16_4_half` | 4 | 45.75 | 0.93x | 33.72 | 0.94x |
+
+Scorecard:
+
+1. **Memory: mostly wrong.** Fetching 40% fewer bytes bought 2%.
+2. **Occupancy: partly right.** More blocks help each design, but the small tray costs more than the extra blocks return.
+3. **`half_counter_3` may lose: wrong.** It won 5-8%, conversions and all.
+4. **`tray16_4` may lose to `tray16_3`: wrong.** It was faster despite spilling.
+
+## Round 2: a new suspect
+
+The P5000 has more measured memory bandwidth than the P40 (273 vs 252 GB/s) and is still 1.35x slower. That is close to the
+gap in SMs x clock, so the limit is inside the SM. The arithmetic does not fill the time either, which leaves the
+**shared-memory load path**.
+
+Counting shared-memory loads per 32 keys, per block, in warp instructions (from the source, before the compiler merges any):
+
+| Kernel | Loads | Relative | Measured time, P5000 / P40 |
+| --- | --- | --- | --- |
+| `original` | 4736 | 1.00 | 1.00 / 1.00 |
+| `tray16_2` | 5760 | 1.22 | 1.23 / 1.25 |
+| `wide` | 3200 | 0.68 | predicted 0.68 |
+| `wide_half` | 2688 | 0.57 | predicted 0.57 at best |
+
+`tray16_2` also adds synchronisation, so it does not prove the theory. `wide` is the real test: same arithmetic, same bytes
+from GPU memory, a third fewer shared-memory loads.
+
+**Prediction, written before running it:** `wide` takes about 29 ms on the P5000 and 21 ms on the P40. If it barely moves,
+the theory is wrong.

@@ -151,6 +151,133 @@ __global__ void __launch_bounds__(256, NB) attn(const int* __restrict__ Q, const
   }
 }
 
+// "Big hands": half as many threads per block, each holding twice the work.
+//
+// A thread that computes an r x c tile loads r + c numbers from shared memory and gets r * c multiplies out of them.
+// The original blends 4 x 8 tiles (12 loads, 32 multiplies) and scores 4 x 2 (6 loads, 8 dp4a). With 128 threads the tiles
+// become 8 x 8 (16 loads, 64 multiplies) and 4 x 4 (8 loads, 16 dp4a): the same arithmetic from about a third fewer loads.
+// With SH, one 4-byte load also brings two 16-bit values.
+template <bool GH, bool SH, int NB>
+__global__ void __launch_bounds__(128, NB) attn_wide(const int* __restrict__ Q, const int* __restrict__ K, const float* __restrict__ qs,
+                     const float* __restrict__ ks, const void* __restrict__ V, float* __restrict__ O, int L, float sm) {
+  constexpr int BN = 32, NT = 128, VW = SH ? HD / 2 + 1 : HD + 1;
+  __shared__ int Qs[BM][DW + 1];
+  __shared__ int Ks[BN][DW + 1];
+  __shared__ float Ss[BM][BN + 1];
+  __shared__ float m_s[BM], l_s[BM], a_s[BM];
+  __shared__ int Vs[BN][VW];
+  const int tid = threadIdx.x;
+  const int sy = tid % 16, sx = tid / 16;         // scoring tile: queries sy + 16 i, keys sx * 4 + j
+  const int ty = tid / 16, tx = tid % 16;         // blending tile: queries ty * 8 + i, 8 channels spread by 16
+  const int bh = blockIdx.y, q0 = blockIdx.x * BM;
+  const long base = (long)bh * L;
+
+  for (int i = tid; i < BM * (DW / 4); i += NT) {
+    int r = i / (DW / 4), w = (i % (DW / 4)) * 4, row = q0 + r;
+    int4 v = row < L ? reinterpret_cast<const int4*>(Q + (base + row) * DW)[w / 4] : make_int4(0, 0, 0, 0);
+    Qs[r][w] = v.x; Qs[r][w + 1] = v.y; Qs[r][w + 2] = v.z; Qs[r][w + 3] = v.w;
+  }
+  if (tid < BM) { m_s[tid] = -INFINITY; l_s[tid] = 0.f; }
+  float qsc[4], o[8][8];
+  for (int i = 0; i < 4; i++) { int row = q0 + sy + 16 * i; qsc[i] = row < L ? qs[base + row] * sm : 0.f; }
+  for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] = 0.f;
+  __syncthreads();
+
+  for (int k0 = 0; k0 < L; k0 += BN) {
+    for (int i = tid; i < BN * (DW / 4); i += NT) {
+      int r = i / (DW / 4), w = (i % (DW / 4)) * 4, row = k0 + r;
+      int4 v = row < L ? reinterpret_cast<const int4*>(K + (base + row) * DW)[w / 4] : make_int4(0, 0, 0, 0);
+      Ks[r][w] = v.x; Ks[r][w + 1] = v.y; Ks[r][w + 2] = v.z; Ks[r][w + 3] = v.w;
+    }
+    if (GH) {
+      for (int i = tid; i < BN * (HD / 8); i += NT) {
+        int r = i / (HD / 8), h = i % (HD / 8), row = k0 + r;
+        int4 v = row < L ? reinterpret_cast<const int4*>((const __half*)V + (base + row) * HD)[h] : make_int4(0, 0, 0, 0);
+        int p[4] = {v.x, v.y, v.z, v.w};
+        for (int b = 0; b < 4; b++) {
+          if (SH) Vs[r][h * 4 + b] = p[b];
+          else {
+            __half2 x = *reinterpret_cast<__half2*>(&p[b]);
+            reinterpret_cast<float*>(Vs[r])[h * 8 + b * 2] = __low2float(x);
+            reinterpret_cast<float*>(Vs[r])[h * 8 + b * 2 + 1] = __high2float(x);
+          }
+        }
+      }
+    } else {
+      for (int i = tid; i < BN * (HD / 4); i += NT) {
+        int r = i / (HD / 4), h = i % (HD / 4), row = k0 + r;
+        float4 v = row < L ? reinterpret_cast<const float4*>((const float*)V + (base + row) * HD)[h] : make_float4(0, 0, 0, 0);
+        if (SH) {
+          __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+          Vs[r][h * 2] = *reinterpret_cast<int*>(&a); Vs[r][h * 2 + 1] = *reinterpret_cast<int*>(&b);
+        } else {
+          float* d = reinterpret_cast<float*>(Vs[r]) + h * 4;
+          d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+        }
+      }
+    }
+    __syncthreads();
+    {
+      int acc[4][4];
+      for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0;
+#pragma unroll 8
+      for (int w = 0; w < DW; w++) {
+        int qa[4], kb[4];
+        for (int i = 0; i < 4; i++) qa[i] = Qs[sy + 16 * i][w];
+        for (int j = 0; j < 4; j++) kb[j] = Ks[sx * 4 + j][w];
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = __dp4a(qa[i], kb[j], acc[i][j]);
+      }
+      for (int j = 0; j < 4; j++) {
+        int c = sx * 4 + j, col = k0 + c;
+        float ksc = col < L ? ks[base + col] : 0.f;
+        for (int i = 0; i < 4; i++) Ss[sy + 16 * i][c] = col < L ? (float)acc[i][j] * qsc[i] * ksc : -INFINITY;
+      }
+    }
+    __syncthreads();
+    {   // running softmax, 2 threads per query, 16 keys each
+      int r = tid / 2, part = tid % 2;
+      float mx = -INFINITY;
+      for (int c = 0; c < 16; c++) mx = fmaxf(mx, Ss[r][part * 16 + c]);
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+      float m_old = m_s[r], m_new = fmaxf(m_old, mx), sum = 0.f;
+      __syncwarp();
+      for (int c = 0; c < 16; c++) {
+        float s = Ss[r][part * 16 + c], p = s == -INFINITY ? 0.f : __expf(s - m_new);
+        Ss[r][part * 16 + c] = p; sum += p;
+      }
+      sum += __shfl_xor_sync(0xffffffff, sum, 1);
+      if (part == 0) {
+        float alpha = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
+        a_s[r] = alpha; l_s[r] = l_s[r] * alpha + sum; m_s[r] = m_new;
+      }
+    }
+    __syncthreads();
+    for (int i = 0; i < 8; i++) { float a = a_s[ty * 8 + i]; for (int j = 0; j < 8; j++) o[i][j] *= a; }
+#pragma unroll 4
+    for (int c = 0; c < BN; c++) {
+      float pa[8], vb[8];
+      for (int i = 0; i < 8; i++) pa[i] = Ss[ty * 8 + i][c];
+      for (int j = 0; j < (SH ? 4 : 8); j++) {
+        if (SH) {
+          int w = Vs[c][tx + 16 * j]; __half2 h = *reinterpret_cast<__half2*>(&w);
+          vb[2 * j % 8] = __low2float(h); vb[(2 * j + 1) % 8] = __high2float(h);
+        } else vb[j] = reinterpret_cast<const float*>(Vs[c])[tx + 16 * j];
+      }
+      for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) o[i][j] += pa[i] * vb[j];
+    }
+    __syncthreads();
+  }
+  for (int i = 0; i < 8; i++) {
+    int r = ty * 8 + i, row = q0 + r;
+    if (row >= L) continue;
+    float inv = 1.f / l_s[r];
+    for (int j = 0; j < 8; j++) {
+      int d = SH ? 2 * (tx + 16 * (j / 2)) + j % 2 : tx + 16 * j;
+      O[(base + row) * HD + d] = o[i][j] * inv;
+    }
+  }
+}
+
 // reads n float4 as fast as the card can, to learn its real memory speed
 __global__ void read_all(const float4* __restrict__ x, long n, float* out) {
   float s = 0.f;
@@ -161,7 +288,7 @@ __global__ void read_all(const float4* __restrict__ x, long n, float* out) {
 }
 
 typedef void (*Kern)(const int*, const int*, const float*, const float*, const void*, float*, int, float);
-struct Variant { const char* name; Kern fn; int BN; bool GH, SH; std::vector<float> ms; double err; };
+struct Variant { const char* name; Kern fn; int BN; bool GH, SH; std::vector<float> ms; double err; int NT = 256; };
 
 static double median(std::vector<float> v) {
   std::sort(v.begin(), v.end()); size_t n = v.size();
@@ -242,11 +369,14 @@ int main(int argc, char** argv) {
     {"tray16_4",        attn<16, false, false, 4>, 16, false, false, {}, 0},
     {"tray16_3_half",   attn<16, true,  false, 3>, 16, true,  false, {}, 0},
     {"tray16_4_half",   attn<16, true,  false, 4>, 16, true,  false, {}, 0},
+    {"wide",            attn_wide<false, false, 2>, 32, false, false, {}, 0, 128},   // fewer shared-memory loads only
+    {"wide_fetch",      attn_wide<true,  false, 2>, 32, true,  false, {}, 0, 128},
+    {"wide_half",       attn_wide<true,  true,  3>, 32, true,  true,  {}, 0, 128},   // and two values per load, 3 blocks
   };
   dim3 grid((L + BM - 1) / BM, BH);
   auto run = [&](Variant& a) {
     CK(cudaEventRecord(e0));
-    a.fn<<<grid, 256>>>(dQ, dK, dqs, dks, a.GH ? (const void*)dVh : (const void*)dV, dO, L, sm);
+    a.fn<<<grid, a.NT>>>(dQ, dK, dqs, dks, a.GH ? (const void*)dVh : (const void*)dV, dO, L, sm);
     CK(cudaGetLastError()); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
     float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); return ms;
   };
@@ -271,7 +401,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < vars.size(); i++) {
     Variant& a = vars[i]; cudaFuncAttributes at; CK(cudaFuncGetAttributes(&at, a.fn));
     // blocks that can sit on one SM at once: 96 KB of shared memory and 64k registers on GP102/GP104
-    int blk = std::min(98304 / std::max(1, (int)at.sharedSizeBytes), 65536 / (std::max(1, at.numRegs) * 256));
+    int blk = std::min(98304 / std::max(1, (int)at.sharedSizeBytes), 65536 / (std::max(1, at.numRegs) * a.NT));
     double bytes = (double)grid.x * BH * L * (HD + 4 + HD * (a.GH ? 2 : 4));       // keys, key scales and values
     double mem = bytes / (bw * 1e6), t = median(a.ms), lo = *std::min_element(a.ms.begin(), a.ms.end()), hi = *std::max_element(a.ms.begin(), a.ms.end());
     printf("%-22s %8.2f %6.2fx %6.1f %5d %7d %8.1f %6.2f%%\n", a.name, t, t0 / t, at.sharedSizeBytes / 1024., at.numRegs, blk, mem, a.err);
