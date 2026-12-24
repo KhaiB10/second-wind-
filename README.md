@@ -16,13 +16,26 @@ The Tesla P40 (Pascal, 2016) is a cheap 24 GB card, but it is weak at 16-bit flo
 > **Correction, December 2026.** Until now the node in this repo had no `+attention` option and never called `attn.py`, so
 > nobody else could reproduce the last two rows of this table. That was our mistake. The option is now in the node, rebuilt on
 > ComfyUI's attention hook. The times above were measured in November with the version that was never published, and have not
-> been re-measured with this one.
+> been reproduced: the published version was measured on 24 December, below, and is slower than that.
 
 **New: a faster attention kernel, on two cards.** In a standalone benchmark the kernel is now **1.43x faster on a Quadro
 P5000 and 1.42x faster on a Tesla P40**, with the same error. It had been limited to two thread blocks per SM; storing
 the values in 16 bits made room for a third, and fetching each batch of keys early hides the wait for memory. Predictions, results and the ideas that failed: [bench/README.md](bench/README.md).
 Called from PyTorch with
-preparation included, it is 1.38x and 1.33x. It has not been timed on a full picture yet.
+preparation included, it is 1.38x and 1.33x. 
+
+**Full pictures with the published node** (24 December 2026, Tesla P40, ComfyUI 0.50.0, Z-Image Turbo, 1024x1024, 8 steps,
+seconds from request to saved file, one timed picture per mode after a warm-up):
+
+| Mode | Seconds | Speed |
+| --- | --- | --- |
+| `off` | 67.4 | 1.00x |
+| `int8_spike_split` | 40.6 | 1.66x |
+| **`int8_spike_split+attention`** | **34.5** | **1.95x** |
+
+ComfyUI also moved most of the model off the card and back for every picture in this test, which costs all three modes time and
+is included. On the 16 GB Quadro P5000 `off` works, but both INT8 modes are blocked for now: the node keeps its own INT8 weights
+next to ComfyUI's copy, and together they do not fit. Reproduce with `bench/setup_comfy.sh` and `bench/picture.py`.
 
 ![normal math vs INT8 vs INT8 with spike splitting](docs/compare.png)
 
