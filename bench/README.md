@@ -69,3 +69,21 @@ from GPU memory, a third fewer shared-memory loads.
 
 **Prediction, written before running it:** `wide` takes about 29 ms on the P5000 and 21 ms on the P40. If it barely moves,
 the theory is wrong.
+
+## Round 2 results (2026-12-23)
+
+Round 1 variants repeated within 0.3%. 0.06% error throughout.
+
+| Variant | Threads x blocks per SM | P5000 ms | P5000 speed | P40 ms | P40 speed |
+| --- | --- | --- | --- | --- | --- |
+| `original` | 256 x 2 | 42.71 | 1.00x | 31.58 | 1.00x |
+| `wide` | 128 x 2 | 41.89 | 1.02x | 31.74 | 1.00x |
+| `wide_fetch` | 128 x 2 | 41.29 | 1.03x | 31.48 | 1.00x |
+| **`wide_half`** | 128 x 3 | **32.27** | **1.32x** | **24.17** | **1.31x** |
+
+**The prediction was wrong.** `wide` was predicted at 29 / 21 ms and did not move, so shared-memory loads alone are not the
+limit. One possible reason, not yet tested: `wide` also halves the threads on each SM (512 to 256), leaving fewer to cover
+for each other while loads are in flight.
+
+`wide_half` is the best kernel so far, but it changes two things at once: two values per load, and a third block per SM.
+Round 3 has to separate them. Until then we know *that* it is faster, not *why*.
